@@ -694,7 +694,7 @@ async def test_m3_text_ending_in_a_partial_start_tag_reaches_the_chat_stream(
     assert finish_reason == "stop"
 
 
-@pytest.mark.parametrize("key", ["tool_call", "label"])
+@pytest.mark.parametrize("key", ["tool_call", "invoke", "label"])
 def test_namespaced_tool_call_argument_all_two_chunk_splits(parser, key):
     output = (
         f"{NS}<tool_call>\n"
@@ -1161,3 +1161,141 @@ def test_m3_every_two_chunk_split_with_prompt_opened_think(
             assert calls == [expected]
     finally:
         prompt_opens_reasoning_var.reset(token)
+
+
+def test_namespaced_and_legacy_nested_invoke_arguments(parser):
+    nested_ns = (
+        f"{NS}<tool_call>\n"
+        f'{NS}<invoke name="run_hook">'
+        f"{NS}<invoke>{NS}<invoke>inner{NS}</invoke>{NS}</invoke>"
+        f"{NS}<invoke mode>fast{NS}</invoke mode>"
+        f"{NS}<timeout>30{NS}</timeout>"
+        f"{NS}</invoke>\n"
+        f'{NS}<invoke name="second">'
+        f"{NS}<invoke>one{NS}</invoke>"
+        f"{NS}<invoke>two{NS}</invoke>"
+        f"{NS}</invoke>\n"
+        f"{NS}</tool_call>"
+    )
+    assert parser.extract_tool_calls(nested_ns) == [
+        (
+            None,
+            "run_hook",
+            {"invoke": {"invoke": "inner"}, "invoke mode": "fast", "timeout": 30},
+        ),
+        (None, "second", {"invoke": ["one", "two"]}),
+    ]
+
+    legacy_xml = (
+        '<minimax:tool_call><invoke name="run_hook">'
+        "<invoke>on_start</invoke><hook><invoke>sync</invoke></hook><timeout>30</timeout>"
+        '</invoke><invoke name="next"><invoke>after</invoke></invoke></minimax:tool_call>'
+    )
+    expected_legacy = [
+        ("run_hook", {"invoke": "on_start", "hook": {"invoke": "sync"}, "timeout": 30}),
+        ("next", {"invoke": "after"}),
+    ]
+    assert parser.extract_tool_calls(legacy_xml) == [
+        (None, name, args) for name, args in expected_legacy
+    ]
+    for split in range(1, len(legacy_xml)):
+        content, calls = _stream_m3(parser, [legacy_xml[:split], legacy_xml[split:]])
+        assert content == ""
+        assert calls == expected_legacy
+
+    legacy_param_with_raw_invoke = (
+        '<minimax:tool_call><invoke name="write">'
+        '<parameter name="code">close with </invoke> or <invoke> tag</parameter>'
+        '<parameter name="path">a.py</parameter>'
+        "</invoke></minimax:tool_call>"
+    )
+    assert parser.extract_tool_calls(legacy_param_with_raw_invoke) == [
+        (
+            None,
+            "write",
+            {"code": "close with </invoke> or <invoke> tag", "path": "a.py"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_namespaced_invoke_argument_rendered_by_m3_template(stream):
+    model = _m3_model()
+    family = _m3_family()
+    model.model_family = family
+    arguments = {
+        "invoke": "on_start",
+        "nested": {"invoke": "sync"},
+        "hooks": [{"invoke": "each"}],
+        "timeout": 30,
+    }
+    call = {
+        "id": "c1",
+        "type": "function",
+        "function": {"name": "run_hook", "arguments": json.dumps(arguments)},
+    }
+    prompt = model.get_full_context(
+        [
+            {"role": "user", "content": "Run hook"},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": "done"},
+        ],
+        family.chat_template,
+        tools=[{"type": "function", "function": {"name": "run_hook"}}],
+    )
+    start = prompt.index(f'{NS}<tool_call>\n{NS}<invoke name="run_hook">')
+    end = prompt.rindex(f"{NS}</tool_call>") + len(f"{NS}</tool_call>")
+
+    assert await _run_m3(model, prompt[start:end], "stop", stream, None) == (
+        "",
+        [("run_hook", arguments)],
+        "tool_calls",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "truncated,stream_holds_block",
+    [
+        (
+            f'{NS}<tool_call>\n{NS}<invoke name="log">{NS}<invoke>x{NS}</invoke>',
+            True,
+        ),
+        (
+            f'{NS}<tool_call>\n{NS}<invoke name="log">{NS}<invoke>x{NS}</invoke>\n{NS}</tool_call>',
+            False,
+        ),
+        ('<minimax:tool_call><invoke name="log"><invoke>x</invoke>', True),
+    ],
+    ids=["namespaced_open_block", "namespaced_closed_block", "legacy"],
+)
+async def test_unclosed_invoke_after_inner_invoke_argument_is_not_emitted(
+    truncated, stream_holds_block
+):
+    result = _m3_model()._post_process_completion(
+        None, "test-model", _completion("Checking.\n" + truncated, "length")
+    )
+    choice = result["choices"][0]
+    assert not choice["message"].get("tool_calls")
+    assert choice["message"]["content"] == "Checking.\n" + truncated
+    assert choice["finish_reason"] == "length"
+
+    async def chunks():
+        yield _completion("Checking.\n", None)
+        yield _completion(truncated, None)
+        yield _completion("", "length")
+
+    content, calls, finish_reason = "", [], None
+    async for chunk in _m3_model()._async_to_tool_completion_chunks(chunks()):
+        for stream_choice in chunk["choices"]:
+            content += stream_choice["delta"].get("content") or ""
+            calls += stream_choice["delta"].get("tool_calls") or []
+            finish_reason = stream_choice["finish_reason"] or finish_reason
+
+    expected_content = (
+        "Checking.\n" if stream_holds_block else "Checking.\n" + truncated
+    )
+    assert content == expected_content
+    assert calls == []
+    assert finish_reason == "length"

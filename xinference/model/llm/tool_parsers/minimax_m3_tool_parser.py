@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 NAMESPACE = "]<]minimax[>["
 NAMESPACED_START = NAMESPACE + "<tool_call>"
 NAMESPACED_END = NAMESPACE + "</tool_call>"
+NAMESPACED_INVOKE_START = NAMESPACE + "<invoke>"
+NAMESPACED_INVOKE_END = NAMESPACE + "</invoke>"
 
 
 @register_tool_parser("minimax_m3")
@@ -59,6 +61,16 @@ class MiniMaxM3ToolParser(ToolParser):
             + r"<invoke\s+name=[\"']([^\"']+)[\"']>(.*?)"
             + re.escape(NAMESPACE)
             + r"</invoke>",
+            re.DOTALL,
+        )
+        self.invoke_open_regex = re.compile(r"<invoke\s+name=[\"']([^\"']+)[\"']>")
+        self.namespaced_invoke_open_regex = re.compile(
+            re.escape(NAMESPACE) + r"<invoke\s+name=[\"']([^\"']+)[\"']>"
+        )
+        self.legacy_invoke_token_regex = re.compile(
+            r"<parameter\s+name=[\"'][^\"']+[\"']>.*?</parameter>"
+            r"|<invoke\s*>"
+            r"|</invoke>",
             re.DOTALL,
         )
 
@@ -163,6 +175,24 @@ class MiniMaxM3ToolParser(ToolParser):
         return result
 
     @staticmethod
+    def _find_balanced_end(
+        text: str, cursor: int, open_tag: str, close_tag: str
+    ) -> int:
+        depth = 1
+        next_open = text.find(open_tag, cursor)
+        next_close = text.find(close_tag, cursor)
+        while next_close != -1:
+            if next_open != -1 and next_open < next_close:
+                depth += 1
+                next_open = text.find(open_tag, next_open + len(open_tag))
+            else:
+                depth -= 1
+                if depth == 0:
+                    return next_close
+                next_close = text.find(close_tag, next_close + len(close_tag))
+        return -1
+
+    @staticmethod
     def _find_namespaced_block_end(text: str, start: int) -> int:
         """Find the closing tag matching the namespaced block opening at start.
 
@@ -170,22 +200,9 @@ class MiniMaxM3ToolParser(ToolParser):
         argument named ``tool_call`` introduces balanced nested ``NAMESPACED_START``
         / ``NAMESPACED_END`` pairs inside the outer envelope.
         """
-        depth = 1
-        cursor = start + len(NAMESPACED_START)
-        next_open = text.find(NAMESPACED_START, cursor)
-        next_close = text.find(NAMESPACED_END, cursor)
-        while next_close != -1:
-            if next_open != -1 and next_open < next_close:
-                depth += 1
-                next_open = text.find(
-                    NAMESPACED_START, next_open + len(NAMESPACED_START)
-                )
-            else:
-                depth -= 1
-                if depth == 0:
-                    return next_close
-                next_close = text.find(NAMESPACED_END, next_close + len(NAMESPACED_END))
-        return -1
+        return MiniMaxM3ToolParser._find_balanced_end(
+            text, start + len(NAMESPACED_START), NAMESPACED_START, NAMESPACED_END
+        )
 
     def _scan_segments(self, text: str) -> Tuple[List[Tuple[str, bool]], Optional[int]]:
         """Split text into plain text, reasoning, and tool-call segments, left to right.
@@ -333,26 +350,59 @@ class MiniMaxM3ToolParser(ToolParser):
                 duplicate_keys.add(key)
         return args
 
+    def _find_legacy_invoke_end(self, text: str, cursor: int) -> int:
+        depth = 1
+        for token_match in self.legacy_invoke_token_regex.finditer(text, cursor):
+            token = token_match.group(0)
+            if token.startswith("<parameter"):
+                continue
+            if token == "</invoke>":
+                depth -= 1
+                if depth == 0:
+                    return token_match.start()
+            else:
+                depth += 1
+        return -1
+
+    def _iter_invoke_calls(
+        self, tool_block: str, namespaced: bool
+    ) -> List[Tuple[str, str]]:
+        open_regex = (
+            self.namespaced_invoke_open_regex if namespaced else self.invoke_open_regex
+        )
+        close_tag = NAMESPACED_INVOKE_END if namespaced else "</invoke>"
+        calls: List[Tuple[str, str]] = []
+        pos = 0
+        while True:
+            match = open_regex.search(tool_block, pos)
+            if match is None:
+                break
+            body_start = match.end()
+            body_end = (
+                self._find_balanced_end(
+                    tool_block,
+                    body_start,
+                    NAMESPACED_INVOKE_START,
+                    NAMESPACED_INVOKE_END,
+                )
+                if namespaced
+                else self._find_legacy_invoke_end(tool_block, body_start)
+            )
+            if body_end == -1:
+                break
+            calls.append((match.group(1), tool_block[body_start:body_end]))
+            pos = body_end + len(close_tag)
+        return calls
+
     def _parse_invoke_calls(
         self, tool_block: str, block_format: Optional[str] = None
     ) -> List[Tuple[str, Dict[str, Any]]]:
         results = []
         if block_format is None:
             block_format = self._block_format(tool_block)
-        regex = (
-            self.namespaced_invoke_regex
-            if block_format == NAMESPACED_START
-            else self.invoke_regex
-        )
-        for name, body in regex.findall(tool_block):
-            results.append(
-                (
-                    name,
-                    self._parse_invoke_args(
-                        name, body, block_format == NAMESPACED_START
-                    ),
-                )
-            )
+        namespaced = block_format == NAMESPACED_START
+        for name, body in self._iter_invoke_calls(tool_block, namespaced):
+            results.append((name, self._parse_invoke_args(name, body, namespaced)))
         return results
 
     def _get_function_calls(self, model_output: str) -> List[str]:
